@@ -37,7 +37,7 @@ An estimate item flows through ordered layers. Each layer either resolves the it
 - **Where its authority ends:** semantic similarity only chooses among candidates that passed Layer 2. It breaks ties, it never overrides hard technical facts.
 - **What it skips:** archived and superseded price lists. When several entries qualify, the newest valid one wins, so re-running a match gives stable results.
 
-### Layer 4: LLM Re-ranking (optional, off by default)
+### Layer 4: LLM Re-ranking (behind a switch, on in production since November 2026)
 - **When it runs:**
   - when the best Layer 3 candidate sits in the ambiguous similarity band;
   - to confirm the matches Layer 3 would auto-accept (similarity ≥ 0.9). The measurement showed this is where the remaining errors hid. If the LLM does not answer on a confirmation, the item goes to human review, never to an auto-accept.
@@ -48,6 +48,8 @@ An estimate item flows through ordered layers. Each layer either resolves the it
   - Anything else: human review, with the LLM's pick stored on the item and shown in the review queue as an "AI suggestion".
   - Errors, timeouts or an invalid answer: human review without a suggestion.
 - **Model:** a non-reasoning model at temperature 0. Reasoning model families, which reject the temperature parameter, are handled.
+- **Model and limits:** `gpt-4.1-mini`; 12 candidates are fetched from Layer 3 and the 5 that survive Layer 2 are shown; auto-accept from confidence 85.
+- **Rules written from failures:** parameters must match exactly, including single vs double gang; work-only lines (measurements, connecting wires, excavation, transport) must get `null`.
 - **Switch:** turned on with an environment variable, no code change.
 
 ### Unit gate
@@ -112,7 +114,23 @@ The evaluation script runs `decideMatch()` over labelled sets of estimate-style 
   - **Small sample.** 39 holdout lines, so confidence intervals are wide.
   - **Not fully independent.** The holdout was written by the same author as the rules.
   - **Not fully deterministic.** The model is not deterministic even at temperature 0, and runs differ by 1–2 items. One known failure repeats: a `YDY 3x1.5` cable matched to the flat `YDYp` variant when the right cable was not among the candidates.
-  - **Next step.** A run on a real customer estimate comes before enabling the layer in production.
+
+**Re-run on the held-out set (December 2026)**, after the catalog and prompt changes: top-1 100% (22/22), 22 of 39 lines matched automatically, all correct, 0 wrong automatic matches (3 without the LLM). Model cost of the whole run: $0.0087 for 26 calls; mean latency 1199 ms per line (354 ms without the LLM).
+
+**Real data (December 2026).** 176 lines from public tender bills of quantities against 12,303 products from public manufacturer price lists (Ospel, Kopos, two Elektro-Plast lists). The run happens in one database transaction that is rolled back at the end.
+
+| | Without LLM | With LLM |
+|---|---|---|
+| Top-1 accuracy (22 catalog items) | 9.1% | 13.6% |
+| Recognised "not in catalog" (147 items) | 14.3% | 27.2% |
+| Matched automatically | 0 / 176 | 7 / 176 |
+| of which wrong | 0 | 4 |
+| Mean latency per item | 485 ms | 942 ms |
+| Model cost of the run | - | $0.021 |
+
+- **Why so much weaker:** manufacturer catalogs hold hundreds of near-identical socket and switch variants, and embeddings barely separate "single" from "double". The right product was among the 5 candidates for only 4 of the 18 catalog items that reached the LLM.
+- **What the measurement changed:** the first version auto-accepted 8 items, 5 wrongly, including 2 labour lines taken as products. The work-only rule removed those.
+- **What it did not fix:** retrieval. Searching by the product description alone was tried and withdrawn. Hybrid retrieval and a suggest-only mode for such catalogs are the next step.
 
 ---
 
@@ -137,22 +155,22 @@ The evaluation script runs `decideMatch()` over labelled sets of estimate-style 
 - **Untrusted input is contained:**
   - uploaded files go through a file sandbox (type and size checks);
   - URL imports are size-capped while streaming and refuse private, loopback and link-local addresses (SSRF);
-  - background jobs take the tenant from the job row, never from the payload.
 
 ---
 
 ## Data & background work
 
 - **Database:** PostgreSQL 17 on Supabase with `pgvector` (semantic search) and `pg_trgm` (fuzzy lookup, dictionary trust).
-- **Schema changes:** versioned, idempotent SQL migrations (15 so far), runnable as a script or an admin route.
-- **Background work:** heavy ingestion (parsing large price lists, URL sync) runs through a background job processor and cron routes, not inside the request and response cycle.
+- **Schema changes:** versioned, idempotent SQL migrations (18 so far), runnable as a script or an admin route.
+- **Scheduled work:** a Vercel cron route syncs price lists imported from supplier links every night at 03:00 UTC, each source with its own tenant.
+- **Demo sandboxes:** each demo login runs one PL/pgSQL function that copies the template company in a single transaction, with deterministic IDs and dates shifted to today. Copies expire after 24 hours; creation is limited to 10 per IP per hour, and the delete function refuses any tenant that is not a sandbox.
 - **Concurrency:** matching runs with bounded concurrency so large estimates finish within serverless time limits.
 
 ---
 
 ## Testing
 
-- **Vitest suite (195 tests, pure logic, no database or network):**
+- **Vitest suite (227 tests in 13 files, pure logic, no database or network):**
   - LLM routing with a fake transport (confirmations, rejections, timeouts, untouched bands);
   - every correct pair and trap from the evaluation set, against Layer 2;
   - locale number parsing;
@@ -179,9 +197,6 @@ The evaluation script runs `decideMatch()` over labelled sets of estimate-style 
 
 ## Roadmap
 
-- **LLM layer:**
-  - repeat the evaluation several times to average out model variance;
-  - measure on a real customer estimate before enabling the layer in production;
-  - improve recall for cases where the right product is not among the top 5 candidates (`kabel` vs `przewód` wording).
-- **Stripe billing.**
-- **Supplier connectors:** broader URL connectors and scheduled sync.
+- **Retrieval:** hybrid search (vectors plus trigram and parameters) so the right product reaches the top 5 on large manufacturer catalogs.
+- **LLM layer:** a suggest-only mode for catalogs where automatic acceptance is not yet safe; calibrate confidence (on real data, threshold 95 still let 2 of 3 automatic matches through wrong).
+- **Stripe billing** and enforcing the PRO and TEAM plans.
